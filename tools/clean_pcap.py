@@ -2,7 +2,7 @@
 # Copyright (c) 2026 kevtelemetry. MIT License.
 """Make a publishable copy of a raw lab capture. Times, sizes, order and TCP numbers stay real.
 
-  clean_pcap.py IN.pcap OUT.pcap --target IP --port N [--secrets lab.env] [--hide-patch-body]
+  clean_pcap.py IN.pcap OUT.pcap --target IP --port N [--secrets lab.env] [--hide-patch-body] [--hide FILE]
 
 Keeps packets to or from the target, except SSH (the lab's own control channel) and non-IPv4.
 Overwrites secrets and exploit code with X, same length, then recomputes TCP checksums.
@@ -10,10 +10,10 @@ Fails, and deletes the output, if a secret or exploit line survives.
 """
 import argparse, base64, os, re, struct, sys, urllib.parse
 from clean_telemetry import Stream
-HDR = re.compile(rb'(?im)^(?:authorization|cookie|set-cookie|x-csrf-token|proxy-authorization):[ ]*([^\r\n]+)')
-FIELD = re.compile(rb'(?i)(?<![\w-])(?:password|passwd|retype|_csrf|token|access_token|secret)=([^&\s"\'<>]+)')
-JSONF = re.compile(rb'(?i)"(?:password|token|sha1|access_token|secret)"\s*:\s*"([^"]+)"')
-HTML = re.compile(rb'(?i)csrf_?token["\']?\s*[:=]\s*["\']([^"\']{8,})["\']|name="_csrf"[^>]*?(?:value|content)="([^"]{8,})"')
+HDR = re.compile(rb'(?im)^(?:authorization|cookie|set-cookie|x-csrf-token|proxy-authorization|x-mt-authorization):[ ]*([^\r\n]+)')
+FIELD = re.compile(rb'(?i)(?<![\w-])(?:password|passwd|retype|_csrf|token|access_token|secret|dbpass|smtp_auth_password|magic_token|admin_password_confirm|admin_password|config)=([^&\s"\'<>]+)')
+JSONF = re.compile(rb'(?i)"(?:password|token|sha1|access_token|secret|accessToken|sessionId|salt|pubKey|proof)"\s*:\s*"([^"]+)"')
+HTML = re.compile(rb'(?i)csrf_?token["\']?\s*[:=]\s*["\']([^"\']{8,})["\']|name="(?:_csrf|magic_token|config|dbpass|smtp_auth_password)"[^>]*?(?:value|content)="([^"]{4,})"')
 CONTENT = re.compile(rb'"content"\s*:\s*"((?:[^"\\]|\\.)*)"', re.S)
 TOK = re.compile(rb'\\u[0-9a-fA-F]{4}|\\.|[^\\]', re.S)
 
@@ -32,7 +32,8 @@ def patch_ranges(buf, code):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("src"); ap.add_argument("dst"); ap.add_argument("--target", required=True)
-    ap.add_argument("--port", type=int, required=True); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); a = ap.parse_args()
+    ap.add_argument("--port", type=int, required=True); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); a = ap.parse_args()
+    hides = [re.compile(l.rstrip("\n").encode(), re.S) for l in open(a.hide) if l.strip() and l[0] != "#"] if a.hide else []
     b = open(a.src, "rb").read(); e = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">", b"\x4d\x3c\xb2\xa1": "<", b"\xa1\xb2\x3c\x4d": ">"}[b[:4]]
     assert struct.unpack(e + "I", b[20:24])[0] == 1, "expected an Ethernet capture"
     tgt = bytes(map(int, a.target.split("."))); pk, st, i, seen = [], {}, 24, 0
@@ -60,6 +61,10 @@ def main():
                 if rx is HDR:
                     for c in re.findall(rb'=([^;\s]{12,})|Basic (\S+)', m[1]): vals.add(c[0] or c[1])
                 elif len(m[g]) >= 8 and m[g] != b"password": vals.add(m[g])
+        for rx in hides:
+            for m in rx.finditer(buf):
+                for g in range(1, rx.groups + 1):
+                    if m[g]: r.append(m.span(g)); code.add(m[g])
         if a.hide_patch_body: r += list(patch_ranges(buf, code))
     code = {c for c in code if len(c) >= 12}; vals = {v for v in vals if len(v) >= 6}; clean = {}
     for s, buf in built.items():
