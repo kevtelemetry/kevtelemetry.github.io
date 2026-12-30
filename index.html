@@ -13,6 +13,6 @@ layout: default
 <section id="method" class="prose"><h2>Method</h2>
 <p>Every recording uses one virtual machine with no internet access, running the vulnerable version of the product.</p>
 <ol><li><strong>Idle.</strong> The server runs for 15 minutes with nobody using it.</li>
-<li><strong>Normal use.</strong> A script works as real users would for about 12 minutes. It uses the same feature the exploit abuses.</li>
+<li><strong>Normal use.</strong> A script works as real users would for 12 to 17 minutes. It uses the same feature the exploit abuses.</li>
 <li><strong>Attack.</strong> The machine is rolled back to a clean snapshot, then a public exploit runs against it.</li></ol>
 <p>osquery records processes, connections and file changes. Network traffic is captured outside the machine, so the exploit can't touch it. Before we publish, we remove passwords, cookies, keys and exploit code.</p></section>

@@ -51,6 +51,7 @@ def main():
     vals, code, cut = set(), set(), {}
     env = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets else {}
     pw = {v.strip("'\"") for k, v in env.items() if k.endswith(("PW", "PASS")) and v}
+    vals |= {v[:-1].encode() for v in pw}  # typed with a mistake at the end
     for v in pw: vals |= {v.encode(), urllib.parse.quote_plus(v).encode()} | {base64.b64encode(f"{u}:{v}".encode()) for u in env.values()}
     built = {}
     for s in {id(x): x for l in st.values() for x in l}.values():
@@ -59,7 +60,7 @@ def main():
             for m in rx.finditer(buf):
                 g = next(x for x in range(1, rx.groups + 1) if m[x]); r.append(m.span(g))
                 if rx is HDR:
-                    for c in re.findall(rb'=([^;\s]{12,})|Basic (\S+)', m[1]): vals.add(c[0] or c[1])
+                    for c in re.findall(rb'=([^;\s]{12,})|(?:Basic|[Tt]oken) (\S+)', m[1]): vals.add(c[0] or c[1])
                 elif len(m[g]) >= 8 and m[g] != b"password": vals.add(m[g])
         for rx in hides:
             for m in rx.finditer(buf):

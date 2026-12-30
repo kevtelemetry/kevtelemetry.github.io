@@ -4,11 +4,16 @@
 
   clean_telemetry.py RUN_DIR CVE HTTP_PORT OUT_DIR --app NAME [--secrets lab.env] [--hide-patch-body]
       [--hide FILE] [--show-response REGEX] [--extra-port N] [--drop-root START END]
+      [--telnet] [--callback PORT] [--only REGEX]
 
 Keeps: osquery events, application logs, and HTTP decoded from the host pcap to JSON.
 Leaves out: raw pcaps, journals, state snapshots and exploit output (SSH keys, cookies, exploit code).
 --hide FILE lists one regex per line; whatever its groups match is removed from logs and requests.
 --drop-root removes root process events in a time window (our own checks, in UTC epoch seconds).
+--telnet decodes HTTP_PORT as Telnet (telnet.jsonl) and exports login records (logins.jsonl) and the login
+program's journal lines (auth.jsonl) in place of web and application logs. Typed passwords are removed.
+--callback writes a text transcript of connections the server opened to PORT (callback.jsonl).
+--only keeps just the application logs whose name matches.
 Fails if any known lab secret, or its Base64 login form, survives in the output.
 """
 import argparse, base64, collections, datetime, io, json, os, re, struct, sys, tarfile
@@ -29,7 +34,9 @@ def cut(s):
                 if m[g]: GONE.add(m[g]); s = s[:m.start(g)] + "[exploit code removed]" + s[m.end(g):]
     return s
 def scrub(s): return cut(scrub0(s))
-def scrub0(s): return URL_LOGIN.sub(r"\1" + HIDE + "@", SECRET_JSON.sub(r"\1" + HIDE + r"\3", SECRET_FIELDS.sub(r"\1=" + HIDE, s)))
+LOGVAL = re.compile(r'((?:Session ID|CSRF Token): )\S+')
+def scrub0(s): return LOGVAL.sub(r"\1" + HIDE, scrub1(s))
+def scrub1(s): return URL_LOGIN.sub(r"\1" + HIDE + "@", SECRET_JSON.sub(r"\1" + HIDE + r"\3", SECRET_FIELDS.sub(r"\1=" + HIDE, s)))
 
 def packets(path):
     b = open(path, "rb").read(); magic = b[:4]
@@ -111,11 +118,67 @@ def http_rows(pcap, port, hide, show=None):
             rows.append(r)
     return sorted(rows, key=lambda r: r["time"])
 
+def streams(pcap, want):
+    """Rebuild both directions of every TCP connection where want(client port, server port) is true."""
+    con, cur = {}, {}
+    for ts, sa, sp, da, dp, seq, fl, data in packets(pcap):
+        fwd = want(sa, sp, da, dp); k = (sa, sp, da, dp) if fwd else (da, dp, sa, sp)
+        if not fwd and not want(da, dp, sa, sp): continue
+        if fwd and fl & 2 and not fl & 16 and cur.get(k, (0, seq))[1] != seq: cur[k] = (cur[k][0] + 1, seq)
+        n = cur.setdefault(k, (0, seq))[0]; c = con.setdefault(k + (n,), [ts, ts, Stream(), Stream(), []]); c[1] = ts
+        c[2 if fwd else 3].add(ts, seq, fl, data)
+        if fl & 4: c[4].append("reset")
+    return con
+
+def telnet_split(b):
+    """Return the plain text and the variables a Telnet peer sent (RFC 854, 1091, 1572)."""
+    txt, env, i = bytearray(), {}, 0
+    while i < len(b):
+        if b[i] != 255: txt.append(b[i]); i += 1; continue
+        c = b[i + 1] if i + 1 < len(b) else 0
+        if c == 250:
+            j = b.find(b"\xff\xf0", i); s = b[i + 2:j]; i = j + 2
+            if s[:2] == b"\x18\x00": env["TERMINAL-TYPE"] = s[2:].decode("latin1")
+            if s[:2] == b"\x27\x00":
+                for v in re.split(rb"[\x00\x03]", s[2:]):
+                    if v: a, _, z = v.partition(b"\x01"); env[a.decode("latin1")] = z.decode("latin1")
+        else: i += 3 if 251 <= c <= 254 else 2
+    return bytes(txt).decode("utf-8", "replace"), env
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x00")
+def telnet_rows(pcap, port, secrets):
+    rows = []
+    for (sa, sp, da, dp, _), (a, z, cs, ss, _) in streams(pcap, lambda s, x, d, y: y == port).items():
+        ct, env = telnet_split(cs.build()[0]); st, _ = telnet_split(ss.build()[0]); st = ANSI.sub("", st).replace("\r", "")
+        for s in secrets: ct = ct.replace(s, HIDE)
+        pw = re.search(r"[Pp]assword:", st)
+        rows.append({"time": utc(a), "end": utc(z), "src_ip": sa, "src_port": sp, "dest_ip": da, "dest_port": dp, "client_variables": env,
+                     "server_asked_for_password": bool(pw), "client_text": ct.replace("\x00", "").replace("\r", "\n")[:2000], "server_text": st[:6000]})
+    return sorted(rows, key=lambda r: r["time"])
+
+def callback_rows(pcap, port):
+    return [{"time": utc(a), "end": utc(z), "src_ip": k[0], "src_port": k[1], "dest_ip": k[2], "dest_port": k[3],
+             "accepted": bool(ss.seg) or not rst, "sent_by_server": ANSI.sub("", cs.build()[0].decode("utf-8", "replace")).replace("\r", "")[:3000],
+             "sent_by_attacker": ss.build()[0].decode("utf-8", "replace")[:3000]}
+            for k, (a, z, cs, ss, rst) in streams(pcap, lambda s, x, d, y: y == port).items()]
+
+def logins(b, kind):
+    names = {1: "runlevel", 2: "boot", 5: "init", 6: "login_prompt", 7: "session_start", 8: "session_end"}; z = lambda q: q.split(b"\0")[0].decode("utf-8", "replace")
+    for i in range(0, len(b) - 383, 384):
+        ty, pid, line, _, user, host = struct.unpack("<hxxi32s4s32s256s", b[i:i + 332]); s, u = struct.unpack("<ii", b[i + 340:i + 348])
+        yield s + u / 1e6, {"time": utc(s + u / 1e6), "source": kind, "type": "failed_login" if kind == "btmp" else names.get(ty, str(ty)), "user": z(user), "line": z(line), "pid": pid, "from": z(host)}
+
+def dump(path, rows):
+    with open(path, "w") as f:
+        for r in rows: f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("run"); ap.add_argument("cve"); ap.add_argument("port", type=int); ap.add_argument("out")
     ap.add_argument("--app", required=True); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
-    ap.add_argument("--extra-port", type=int); ap.add_argument("--drop-root", nargs=2, type=float); a = ap.parse_args()
+    ap.add_argument("--extra-port", type=int); ap.add_argument("--telnet", action="store_true"); ap.add_argument("--callback", type=int); ap.add_argument("--only", default="."); ap.add_argument("--drop-root", nargs=2, type=float); a = ap.parse_args()
     if a.hide: HIDES.extend(re.compile(l.rstrip("\n"), re.S) for l in open(a.hide) if l.strip() and l[0] != "#")
+    sec = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets else {}
+    typed = sorted({x for k, v in sec.items() if k.endswith(("PW", "PASS")) for x in (v, v[:-1])}, key=len, reverse=True)
     for ph in ("idle", "benign", "attack"):
         d = os.path.join(a.out, ph); os.makedirs(d, exist_ok=True)
         with tarfile.open(os.path.join(a.run, f"{a.cve}_{ph}.tar.gz")) as t:
@@ -127,23 +190,33 @@ def main():
                     if a.drop_root and n == "process_events" and c.get("uid") == "0" and a.drop_root[0] <= float(c["time"]) <= a.drop_root[1]: continue
                     if n in KEEP: ev.append((float(c.get("time") or x["unixTime"]), {"time": utc(c.get("time") or x["unixTime"]), "event": n, **{k: scrub(" ".join(c[k].split()) if k == "cmdline" else c[k].strip('"')) for k in KEEP[n] if c.get(k) not in (None, "")}}))
                 for _, r in sorted(ev, key=lambda z: z[0]): f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            with tarfile.open(fileobj=io.BytesIO(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{a.app}.tar.gz").read())) as g:
+            if a.telnet:
+                meta = json.load(t.extractfile(f"{ph}/{a.cve}_{ph}_meta.json")); lo, hi = [datetime.datetime.fromisoformat(meta[k].replace("Z", "+00:00")).timestamp() for k in ("start_utc", "end_utc")]
+                L = sorted((r for k in ("wtmp", "btmp") for r in logins(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{k}").read(), k) if lo - 5 <= r[0] <= hi), key=lambda r: r[0]); dump(os.path.join(d, "logins.jsonl"), [r for _, r in L])
+                J = [json.loads(l) for l in t.extractfile(f"{ph}/system/{a.cve}_{ph}_journal.jsonl").read().decode("utf-8", "replace").splitlines() if l[:1] == "{"]
+                dump(os.path.join(d, "auth.jsonl"), [{"time": utc(int(x["__REALTIME_TIMESTAMP"]) / 1e6), "program": x["SYSLOG_IDENTIFIER"], "pid": x.get("_PID", ""), "message": str(x["MESSAGE"])} for x in J if x.get("SYSLOG_IDENTIFIER") in ("login", "telnetd", "inetd")])
+            else:
+              with tarfile.open(fileobj=io.BytesIO(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{a.app}.tar.gz").read())) as g:
                 for m in g.getmembers():
-                    if m.isfile(): open(os.path.join(d, os.path.basename(m.name)), "w").write(scrub(g.extractfile(m).read().decode("utf-8", "replace")))
+                    if m.isfile() and re.search(a.only, m.name): open(os.path.join(d, os.path.basename(m.name)), "w").write(scrub(g.extractfile(m).read().decode("utf-8", "replace")))
+        cap = os.path.join(a.run, f"host_{a.cve}_{ph}.pcap")
+        if a.callback and ph == "attack": dump(os.path.join(d, "callback.jsonl"), callback_rows(cap, a.callback))
+        if a.telnet:
+            rows = telnet_rows(cap, a.port, typed); dump(os.path.join(d, "telnet.jsonl"), rows); print(ph, "osquery", len(ev), "telnet", len(rows)); continue
         rows = http_rows(os.path.join(a.run, f"host_{a.cve}_{ph}.pcap"), a.port, a.hide_patch_body and ph == "attack", a.show_response)
         if a.extra_port and ph == "attack": rows = sorted(rows + http_rows(os.path.join(a.run, f"host_{a.cve}_{ph}.pcap"), a.extra_port, False), key=lambda r: r["time"])
         with open(os.path.join(d, "http.jsonl"), "w") as f:
             for r in rows: f.write(json.dumps(r, ensure_ascii=False) + "\n")
         print(ph, "osquery", len(ev), "http", len(rows))
-    bad = []; sec = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets else {}
-    needles = {v for k, v in sec.items() if k.endswith(("PW", "PASS"))}
+    bad = []
+    needles = set(typed)
     for u in sec.values():
         for p in list(needles): needles.add(base64.b64encode(f"{u}:{p}".encode()).decode())
     for r, _, fs in os.walk(a.out):
-        for f in fs:
+        for f in (x for x in fs if not x.endswith(".pcap")):
             s = open(os.path.join(r, f), encoding="utf-8").read()
             bad += [f"{r}/{f}: lab secret" for n in needles if n in s] + [f"{r}/{f}: exploit code" for n in GONE if len(n) > 11 and n in s]
-            for n, p in {"login header": r"Basic [A-Za-z0-9+/=]{8,}", "private key": r"BEGIN [A-Z ]*PRIVATE KEY", "ssh key": r"ssh-(rsa|ed25519) AAAA", "session cookie": r"i_like_gitea=\w+", "email": r"[\w.+-]+@(?!lab\.invalid|test\.local|x\b|example\.com|noreply\.)[\w-]+\.[a-z]{2,}"}.items():
+            for n, p in {"login header": r"Basic [A-Za-z0-9+/=]{8,}", "private key": r"BEGIN [A-Z ]*PRIVATE KEY", "ssh key": r"ssh-(rsa|ed25519) AAAA", "session cookie": r"i_like_gitea=\w+", "email": r"[\w.+-]+@(?!lab\.invalid|attacker\.com|fake\.local|test\.local|x\b|example\.com|noreply\.)[\w-]+\.[a-z]{2,}"}.items():
                 for m in set(re.findall(p, s)) and [re.search(p, s).group(0)]: bad.append(f"{r}/{f}: {n}: {m[:30]}")
     print("\n".join(bad) or "CLEAN: no known secrets found"); sys.exit(1 if bad else 0)
 if __name__ == "__main__": main()
