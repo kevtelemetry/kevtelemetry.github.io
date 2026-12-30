@@ -1,0 +1,9 @@
+title: kevtelemetry
+description: Recordings of known exploited vulnerabilities, next to normal use of the same server, for people who write detections.
+url: https://kevtelemetry.github.io
+markdown: kramdown
+kramdown: {input: GFM, syntax_highlighter_opts: {disable: true}}
+collections: {articles: {output: true, permalink: "/:name/"}}
+defaults:
+  - {scope: {path: "", type: articles}, values: {layout: article}}
+exclude: [tools, README.md, LICENSE, LICENSE-CONTENT, DISCLAIMER.md]
