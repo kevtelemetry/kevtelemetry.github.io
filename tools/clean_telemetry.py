@@ -4,7 +4,7 @@
 
   clean_telemetry.py RUN_DIR CVE HTTP_PORT OUT_DIR --app NAME [--secrets lab.env] [--hide-patch-body]
       [--hide FILE] [--show-response REGEX] [--extra-port N] [--drop-root START END]
-      [--telnet] [--callback PORT] [--only REGEX]
+      [--telnet] [--callback PORT] [--only REGEX] [--log FILE] [--openwire PORT] [--process REGEX]
 
 Keeps: osquery events, application logs, and HTTP decoded from the host pcap to JSON.
 Leaves out: raw pcaps, journals, state snapshots and exploit output (SSH keys, cookies, exploit code).
@@ -14,12 +14,15 @@ Leaves out: raw pcaps, journals, state snapshots and exploit output (SSH keys, c
 program's journal lines (auth.jsonl) in place of web and application logs. Typed passwords are removed.
 --callback writes a text transcript of connections the server opened to PORT (callback.jsonl).
 --only keeps just the application logs whose name matches.
+--log keeps one plain application log (use instead of --app). --openwire decodes ActiveMQ's own protocol on PORT
+to one line per connection (openwire.jsonl). --process keeps matching lines of the list of processes that
+were already running when the recording started (processes.jsonl).
 Fails if any known lab secret, or its Base64 login form, survives in the output.
 """
 import argparse, base64, collections, datetime, io, json, os, re, struct, sys, tarfile
 HIDE = "[removed]"
 SECRET_HEADERS = {"authorization", "cookie", "set-cookie", "x-csrf-token", "proxy-authorization", "x-mt-authorization"}
-SECRET_FIELDS = re.compile(r'(?i)\b(password|passwd|retype|_csrf|token|access_token|secret|dbpass|smtp_auth_password|magic_token|admin_password_confirm|admin_password|config)=([^&\s"]+)')
+SECRET_FIELDS = re.compile(r'(?i)(?<!\.)\b(password|passwd|retype|_csrf|token|access_token|secret|dbpass|smtp_auth_password|magic_token|admin_password_confirm|admin_password|config)=([^&\s"]+)')
 SECRET_JSON = re.compile(r'(?i)("(?:password|token|sha1|access_token|secret|accessToken|sessionId|salt|pubKey|proof)"\s*:\s*")([^"]+)(")')
 URL_LOGIN = re.compile(r'(\w+://)[^\s/:@]+:[^\s/@]+@')
 KEEP = {"process_events": ["pid", "parent", "uid", "euid", "path", "cmdline", "cwd"],
@@ -162,6 +165,33 @@ def callback_rows(pcap, port):
              "sent_by_attacker": ss.build()[0].decode("utf-8", "replace")[:3000]}
             for k, (a, z, cs, ss, rst) in streams(pcap, lambda s, x, d, y: y == port).items()]
 
+OW = {1: "WireFormatInfo", 2: "BrokerInfo", 3: "ConnectionInfo", 4: "SessionInfo", 5: "ConsumerInfo", 6: "ProducerInfo", 7: "TransactionInfo", 8: "DestinationInfo", 9: "RemoveSubscriptionInfo", 10: "KeepAliveInfo",
+      11: "ShutdownInfo", 12: "RemoveInfo", 14: "ControlCommand", 15: "FlushCommand", 16: "ConnectionError", 17: "ConsumerControl", 18: "ConnectionControl", 20: "MessagePull", 21: "MessageDispatch", 22: "MessageAck",
+      23: "ActiveMQMessage", 24: "ActiveMQBytesMessage", 25: "ActiveMQMapMessage", 26: "ActiveMQObjectMessage", 27: "ActiveMQStreamMessage", 28: "ActiveMQTextMessage", 29: "ActiveMQBlobMessage", 30: "Response", 31: "ExceptionResponse"}
+def java_strings(b):
+    """Readable strings that carry a two-byte length in front, as Java writes them."""
+    for m in re.finditer(rb"(?=\x00([\x08-\xff])([ -~]{8,}))|(?=\x01([\x00-\xff])([ -~]{8,}))", b):
+        n, s = (m[1][0], m[2]) if m[2] else (256 + m[3][0], m[4])
+        if len(s) >= n: yield s[:n]
+def openwire_rows(pcap, port):
+    """One row per connection: which OpenWire commands each side sent, and the text in any exception."""
+    def cmds(b):
+        out, i = [], 0
+        while i + 5 <= len(b):
+            n = struct.unpack("!I", b[i:i + 4])[0]
+            if n > 1 << 24: break
+            out.append(OW.get(b[i + 4], str(b[i + 4]))); i += 4 + n
+            if out[-1] == "ExceptionResponse": break  # its stated length can't be trusted
+        return out
+    rows = []
+    for (sa, sp, da, dp, _), (a, z, cs, ss, _) in streams(pcap, lambda s, x, d, y: y == port).items():
+        cb, sb = cs.build()[0], ss.build()[0]; c, s = cmds(cb), cmds(sb)
+        r = {"time": utc(a), "end": utc(z), "src_ip": sa, "src_port": sp, "dest_ip": da, "dest_port": dp, "client_first_command": c[0] if c else None,
+             "client_commands": dict(collections.Counter(c)), "server_commands": dict(collections.Counter(s)), "client_bytes": len(cb), "server_bytes": len(sb)}
+        if "ExceptionResponse" in c: r["client_exception_text"] = [x.decode() for x in java_strings(cb)]
+        rows.append(r)
+    return sorted(rows, key=lambda r: r["time"])
+
 def logins(b, kind):
     names = {1: "runlevel", 2: "boot", 5: "init", 6: "login_prompt", 7: "session_start", 8: "session_end"}; z = lambda q: q.split(b"\0")[0].decode("utf-8", "replace")
     for i in range(0, len(b) - 383, 384):
@@ -174,7 +204,7 @@ def dump(path, rows):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("run"); ap.add_argument("cve"); ap.add_argument("port", type=int); ap.add_argument("out")
-    ap.add_argument("--app", required=True); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
+    ap.add_argument("--app"); ap.add_argument("--log"); ap.add_argument("--openwire", type=int); ap.add_argument("--process"); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
     ap.add_argument("--extra-port", type=int); ap.add_argument("--telnet", action="store_true"); ap.add_argument("--callback", type=int); ap.add_argument("--only", default="."); ap.add_argument("--drop-root", nargs=2, type=float); a = ap.parse_args()
     if a.hide: HIDES.extend(re.compile(l.rstrip("\n"), re.S) for l in open(a.hide) if l.strip() and l[0] != "#")
     sec = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets else {}
@@ -195,12 +225,17 @@ def main():
                 L = sorted((r for k in ("wtmp", "btmp") for r in logins(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{k}").read(), k) if lo - 5 <= r[0] <= hi), key=lambda r: r[0]); dump(os.path.join(d, "logins.jsonl"), [r for _, r in L])
                 J = [json.loads(l) for l in t.extractfile(f"{ph}/system/{a.cve}_{ph}_journal.jsonl").read().decode("utf-8", "replace").splitlines() if l[:1] == "{"]
                 dump(os.path.join(d, "auth.jsonl"), [{"time": utc(int(x["__REALTIME_TIMESTAMP"]) / 1e6), "program": x["SYSLOG_IDENTIFIER"], "pid": x.get("_PID", ""), "message": str(x["MESSAGE"])} for x in J if x.get("SYSLOG_IDENTIFIER") in ("login", "telnetd", "inetd")])
-            else:
+            if a.process:
+                R = json.load(t.extractfile(f"{ph}/state/{a.cve}_{ph}_processes-start.json"))
+                dump(os.path.join(d, "processes.jsonl"), [{k: scrub(x[k]).strip('"') for k in ("pid", "parent", "uid", "path", "cmdline")} for x in R if re.search(a.process, x["cmdline"])])
+            if a.log: open(os.path.join(d, a.log), "w").write(scrub(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{a.log}").read().decode("utf-8", "replace")))
+            elif not a.telnet:
               with tarfile.open(fileobj=io.BytesIO(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{a.app}.tar.gz").read())) as g:
                 for m in g.getmembers():
                     if m.isfile() and re.search(a.only, m.name): open(os.path.join(d, os.path.basename(m.name)), "w").write(scrub(g.extractfile(m).read().decode("utf-8", "replace")))
         cap = os.path.join(a.run, f"host_{a.cve}_{ph}.pcap")
         if a.callback and ph == "attack": dump(os.path.join(d, "callback.jsonl"), callback_rows(cap, a.callback))
+        if a.openwire: dump(os.path.join(d, "openwire.jsonl"), openwire_rows(cap, a.openwire))
         if a.telnet:
             rows = telnet_rows(cap, a.port, typed); dump(os.path.join(d, "telnet.jsonl"), rows); print(ph, "osquery", len(ev), "telnet", len(rows)); continue
         rows = http_rows(os.path.join(a.run, f"host_{a.cve}_{ph}.pcap"), a.port, a.hide_patch_body and ph == "attack", a.show_response)

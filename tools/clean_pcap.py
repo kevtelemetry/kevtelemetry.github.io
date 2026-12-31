@@ -55,7 +55,8 @@ def main():
     for v in pw: vals |= {v.encode(), urllib.parse.quote_plus(v).encode()} | {base64.b64encode(f"{u}:{v}".encode()) for u in env.values()}
     built = {}
     for s in {id(x): x for l in st.values() for x in l}.values():
-        buf, _ = s.build(); assert len(buf) >= sum({q: len(d) for q, (_, d) in s.seg.items()}.values()) * .98, "gap in a stream"; built[id(s)] = buf; r = cut[id(s)] = []
+        buf, _ = s.build(); z = s.base if s.base is not None else min(s.seg, default=0)
+        assert len(buf) >= max((((q - z) & 0xffffffff) + len(d) for q, (_, d) in s.seg.items() if (q - z) & 0xffffffff < 1 << 31), default=0) * .98, "gap in a stream"; built[id(s)] = buf; r = cut[id(s)] = []
         for rx in (HDR, FIELD, JSONF, HTML):
             for m in rx.finditer(buf):
                 g = next(x for x in range(1, rx.groups + 1) if m[x]); r.append(m.span(g))
