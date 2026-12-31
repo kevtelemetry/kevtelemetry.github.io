@@ -5,6 +5,7 @@
   clean_telemetry.py RUN_DIR CVE HTTP_PORT OUT_DIR --app NAME [--secrets lab.env] [--hide-patch-body]
       [--hide FILE] [--show-response REGEX] [--extra-port N] [--drop-root START END]
       [--telnet] [--callback PORT] [--only REGEX] [--log FILE] [--openwire PORT] [--process REGEX]
+      [--ws] [--show-logins]
 
 Keeps: osquery events, application logs, and HTTP decoded from the host pcap to JSON.
 Leaves out: raw pcaps, journals, state snapshots and exploit output (SSH keys, cookies, exploit code).
@@ -17,11 +18,14 @@ program's journal lines (auth.jsonl) in place of web and application logs. Typed
 --log keeps one plain application log (use instead of --app). --openwire decodes ActiveMQ's own protocol on PORT
 to one line per connection (openwire.jsonl). --process keeps matching lines of the list of processes that
 were already running when the recording started (processes.jsonl).
+--ws writes WebSocket sessions as text (websocket.jsonl), with whether the client sent a Cookie header.
+--show-logins keeps passwords, cookies and tokens readable. Use it when they only work on lab machines that are deleted
+after the run. Patterns in the --hide file are still removed.
 Fails if any known lab secret, or its Base64 login form, survives in the output.
 """
 import argparse, base64, collections, datetime, io, json, os, re, struct, sys, tarfile
 HIDE = "[removed]"
-SECRET_HEADERS = {"authorization", "cookie", "set-cookie", "x-csrf-token", "proxy-authorization", "x-mt-authorization"}
+SECRET_HEADERS = {"authorization", "cookie", "set-cookie", "x-csrf-token", "proxy-authorization", "x-mt-authorization", "marimo-server-token"}
 SECRET_FIELDS = re.compile(r'(?i)(?<!\.)\b(password|passwd|retype|_csrf|token|access_token|secret|dbpass|smtp_auth_password|magic_token|admin_password_confirm|admin_password|config)=([^&\s"]+)')
 SECRET_JSON = re.compile(r'(?i)("(?:password|token|sha1|access_token|secret|accessToken|sessionId|salt|pubKey|proof)"\s*:\s*")([^"]+)(")')
 URL_LOGIN = re.compile(r'(\w+://)[^\s/:@]+:[^\s/@]+@')
@@ -29,14 +33,14 @@ KEEP = {"process_events": ["pid", "parent", "uid", "euid", "path", "cmdline", "c
         "socket_events": ["action", "pid", "path", "family", "local_address", "local_port", "remote_address", "remote_port"],
         "file_events": ["action", "category", "target_path", "uid", "size", "mode"]}
 utc = lambda t: datetime.datetime.fromtimestamp(float(t), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-HIDES, GONE = [], set()
+HIDES, GONE, SHOW = [], set(), []
 def cut(s):
     for rx in HIDES:
         for m in reversed(list(rx.finditer(s))):
             for g in range(rx.groups, 0, -1):
                 if m[g]: GONE.add(m[g]); s = s[:m.start(g)] + "[exploit code removed]" + s[m.end(g):]
     return s
-def scrub(s): return cut(scrub0(s))
+def scrub(s): return cut(s if SHOW else scrub0(s))
 LOGVAL = re.compile(r'((?:Session ID|CSRF Token): )\S+')
 def scrub0(s): return LOGVAL.sub(r"\1" + HIDE, scrub1(s))
 def scrub1(s): return URL_LOGIN.sub(r"\1" + HIDE + "@", SECRET_JSON.sub(r"\1" + HIDE + r"\3", SECRET_FIELDS.sub(r"\1=" + HIDE, s)))
@@ -87,6 +91,7 @@ def messages(buf, marks, response):
         elif response and not re.match(r"HTTP/1\.\d (1\d\d|204|304)", lines[0]): body = buf[p:]; p = len(buf)
         ts = next((t for o, t in reversed(marks) if o <= i), 0)
         yield ts, lines[0], hd, low, body; i = p
+        if low.get("upgrade", "").lower() == "websocket": break  # what follows is not HTTP
 
 def patch_view(content, hide):
     if not hide: return content
@@ -111,13 +116,14 @@ def http_rows(pcap, port, hide, show=None):
         for n, (ts, line, hd, low, body) in enumerate(rq):
             m, uri, _ = line.split(" ", 2); txt = body.decode("utf-8", "replace") if body else ""
             r = {"time": utc(ts), "src_ip": k[0], "src_port": k[1], "dest_ip": k[2], "dest_port": k[3], "method": m, "uri": scrub(uri),
-                 "request_headers": {a: HIDE if a.lower() in SECRET_HEADERS else b for a, b in hd}, "request_bytes": len(body)}
+                 "request_headers": {a: HIDE if a.lower() in SECRET_HEADERS and not SHOW else b for a, b in hd}, "request_bytes": len(body)}
             if uri.endswith("/diffpatch") and txt[:1] == "{":
                 d = json.loads(txt); d["content"] = patch_view(d["content"], hide); r["request_body"] = d
+            elif body[:4] == b"\xac\xed\x00\x05": r["request_body"] = {"format": "Java serialized object", "java_strings": list(dict.fromkeys(s.decode() for s in java_strings(body, 5)))}
             elif txt and ("json" in low.get("content-type", "") or "form" in low.get("content-type", "")): r["request_body"] = scrub(txt)[:1500]
             if n < len(rs):
                 _, sl, sh, slow, sb = rs[n]; r["status"] = int(sl.split(" ")[1]); r["response_type"] = slow.get("content-type", ""); r["response_bytes"] = len(sb)
-                if "/raw/proof" in uri or (show and re.search(show, uri)): r["response_body"] = scrub(sb.decode("utf-8", "replace"))[:1500]
+                if "/raw/proof" in uri or (show and re.search(show, uri)) or r["status"] >= 500: r["response_body"] = scrub(sb.decode("utf-8", "replace"))[:1500]
             rows.append(r)
     return sorted(rows, key=lambda r: r["time"])
 
@@ -168,11 +174,36 @@ def callback_rows(pcap, port):
 OW = {1: "WireFormatInfo", 2: "BrokerInfo", 3: "ConnectionInfo", 4: "SessionInfo", 5: "ConsumerInfo", 6: "ProducerInfo", 7: "TransactionInfo", 8: "DestinationInfo", 9: "RemoveSubscriptionInfo", 10: "KeepAliveInfo",
       11: "ShutdownInfo", 12: "RemoveInfo", 14: "ControlCommand", 15: "FlushCommand", 16: "ConnectionError", 17: "ConsumerControl", 18: "ConnectionControl", 20: "MessagePull", 21: "MessageDispatch", 22: "MessageAck",
       23: "ActiveMQMessage", 24: "ActiveMQBytesMessage", 25: "ActiveMQMapMessage", 26: "ActiveMQObjectMessage", 27: "ActiveMQStreamMessage", 28: "ActiveMQTextMessage", 29: "ActiveMQBlobMessage", 30: "Response", 31: "ExceptionResponse"}
-def java_strings(b):
+def java_strings(b, least=8):
     """Readable strings that carry a two-byte length in front, as Java writes them."""
-    for m in re.finditer(rb"(?=\x00([\x08-\xff])([ -~]{8,}))|(?=\x01([\x00-\xff])([ -~]{8,}))", b):
+    for m in re.finditer(b"(?=\\x00([\\x%02x-\\xff])([ -~]{%d,}))|(?=\\x01([\\x00-\\xff])([ -~]{%d,}))" % (least, least, least), b, re.S):
         n, s = (m[1][0], m[2]) if m[2] else (256 + m[3][0], m[4])
         if len(s) >= n: yield s[:n]
+def ws_text(b):
+    """Text of all WebSocket frames in one direction (RFC 6455)."""
+    out, i, note = [], 0, []
+    while i + 2 <= len(b):
+        op, n, masked, j = b[i] & 15, b[i + 1] & 127, b[i + 1] & 128, i + 2
+        if n == 126: n = struct.unpack("!H", b[j:j + 2])[0]; j += 2
+        elif n == 127: n = struct.unpack("!Q", b[j:j + 8])[0]; j += 8
+        key = b[j:j + 4] if masked else b""; j += len(key); d = b[j:j + n]
+        if masked: d = bytes(x ^ key[k % 4] for k, x in enumerate(d))
+        if op in (0, 1, 2): out.append(d.decode("utf-8", "replace"))
+        i = j + n
+    return out
+def ws_rows(pcap, port):
+    rows = []
+    for (sa, sp, da, dp, _), (a, z, cs, ss, _) in streams(pcap, lambda s, x, d, y: y == port).items():
+        cb, sb = cs.build()[0], ss.build()[0]; at = 0
+        for m in messages(cb, cs.build()[1], False):
+            if m[3].get("upgrade", "").lower() != "websocket": continue
+            i, k = cb.rfind(b"\r\n\r\n", 0, cb.find(b"\r\n\r\n", cb.find(b"pgrade: ")) + 4) + 4, sb.rfind(b"HTTP/1.1 101"); acc = k >= 0
+            c = ws_text(cb[i:]); s = ws_text(sb[sb.find(b"\r\n\r\n", k) + 4:]) if acc else []
+            rows.append({"time": utc(m[0]), "end": utc(z), "src_ip": sa, "src_port": sp, "dest_ip": da, "dest_port": dp, "path": m[1].split(" ")[1], "accepted": acc,
+                         "cookie_header_sent": "cookie" in m[3], "client_messages": len(c), "server_messages": len(s),
+                         "client_text": scrub("".join(c))[:3000], "server_text": scrub(ANSI.sub("", "".join(s)).replace("\r", ""))[:3000 if "terminal" in m[1] else 300]})
+    return sorted(rows, key=lambda r: r["time"])
+
 def openwire_rows(pcap, port):
     """One row per connection: which OpenWire commands each side sent, and the text in any exception."""
     def cmds(b):
@@ -204,10 +235,11 @@ def dump(path, rows):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("run"); ap.add_argument("cve"); ap.add_argument("port", type=int); ap.add_argument("out")
-    ap.add_argument("--app"); ap.add_argument("--log"); ap.add_argument("--openwire", type=int); ap.add_argument("--process"); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
+    ap.add_argument("--app"); ap.add_argument("--log"); ap.add_argument("--openwire", type=int); ap.add_argument("--process"); ap.add_argument("--ws", action="store_true"); ap.add_argument("--show-logins", action="store_true"); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
     ap.add_argument("--extra-port", type=int); ap.add_argument("--telnet", action="store_true"); ap.add_argument("--callback", type=int); ap.add_argument("--only", default="."); ap.add_argument("--drop-root", nargs=2, type=float); a = ap.parse_args()
     if a.hide: HIDES.extend(re.compile(l.rstrip("\n"), re.S) for l in open(a.hide) if l.strip() and l[0] != "#")
-    sec = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets else {}
+    if a.show_logins: SHOW.append(1)
+    sec = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets and not SHOW else {}
     typed = sorted({x for k, v in sec.items() if k.endswith(("PW", "PASS")) for x in (v, v[:-1])}, key=len, reverse=True)
     for ph in ("idle", "benign", "attack"):
         d = os.path.join(a.out, ph); os.makedirs(d, exist_ok=True)
@@ -235,6 +267,7 @@ def main():
                     if m.isfile() and re.search(a.only, m.name): open(os.path.join(d, os.path.basename(m.name)), "w").write(scrub(g.extractfile(m).read().decode("utf-8", "replace")))
         cap = os.path.join(a.run, f"host_{a.cve}_{ph}.pcap")
         if a.callback and ph == "attack": dump(os.path.join(d, "callback.jsonl"), callback_rows(cap, a.callback))
+        if a.ws: dump(os.path.join(d, "websocket.jsonl"), ws_rows(cap, a.port))
         if a.openwire: dump(os.path.join(d, "openwire.jsonl"), openwire_rows(cap, a.openwire))
         if a.telnet:
             rows = telnet_rows(cap, a.port, typed); dump(os.path.join(d, "telnet.jsonl"), rows); print(ph, "osquery", len(ev), "telnet", len(rows)); continue
@@ -253,5 +286,5 @@ def main():
             bad += [f"{r}/{f}: lab secret" for n in needles if n in s] + [f"{r}/{f}: exploit code" for n in GONE if len(n) > 11 and n in s]
             for n, p in {"login header": r"Basic [A-Za-z0-9+/=]{8,}", "private key": r"BEGIN [A-Z ]*PRIVATE KEY", "ssh key": r"ssh-(rsa|ed25519) AAAA", "session cookie": r"i_like_gitea=\w+", "email": r"[\w.+-]+@(?!lab\.invalid|attacker\.com|fake\.local|test\.local|x\b|example\.com|noreply\.)[\w-]+\.[a-z]{2,}"}.items():
                 for m in set(re.findall(p, s)) and [re.search(p, s).group(0)]: bad.append(f"{r}/{f}: {n}: {m[:30]}")
-    print("\n".join(bad) or "CLEAN: no known secrets found"); sys.exit(1 if bad else 0)
+    print("\n".join(bad) or ("DONE: lab logins shown on purpose" if SHOW else "CLEAN: no known secrets found")); sys.exit(1 if bad else 0)
 if __name__ == "__main__": main()

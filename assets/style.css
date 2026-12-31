@@ -36,7 +36,7 @@ code,pre{font-variant-ligatures:none;font-family:"Overpass Mono",ui-monospace,mo
 code{overflow-wrap:anywhere}
 pre{background:var(--paper);border-left:4px solid var(--rule);padding:1rem 1.1rem;overflow-x:auto;line-height:1.55;font-size:.875rem;margin:1rem 0 1.5rem}
 pre code{font-size:1em;overflow-wrap:normal}
-.wrap{white-space:pre-wrap;overflow-wrap:anywhere}.wrap code{white-space:inherit}
+.wrap{white-space:pre-wrap;overflow-wrap:anywhere}.wrap code{white-space:inherit;overflow-wrap:anywhere}
 pre mark{background:none;color:var(--red);font-weight:700}
 table{border-collapse:collapse;width:100%;margin:1rem 0 1.5rem;line-height:1.4}
 th{text-align:left;font-weight:700;border-bottom:2px solid var(--ink);padding:.5rem 1rem .5rem 0}

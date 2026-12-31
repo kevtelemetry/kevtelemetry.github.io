@@ -2,18 +2,19 @@
 # Copyright (c) 2026 kevtelemetry. MIT License.
 """Make a publishable copy of a raw lab capture. Times, sizes, order and TCP numbers stay real.
 
-  clean_pcap.py IN.pcap OUT.pcap --target IP --port N [--secrets lab.env] [--hide-patch-body] [--hide FILE]
+  clean_pcap.py IN.pcap OUT.pcap --target IP --port N [--secrets lab.env] [--hide-patch-body] [--hide FILE] [--show-logins]
 
 Keeps packets to or from the target, except SSH (the lab's own control channel) and non-IPv4.
 Overwrites secrets and exploit code with X, same length, then recomputes TCP checksums.
+--show-logins keeps passwords, cookies and tokens, for lab machines that are deleted after the run. --hide still applies.
 Fails, and deletes the output, if a secret or exploit line survives.
 """
 import argparse, base64, os, re, struct, sys, urllib.parse
 from clean_telemetry import Stream
-HDR = re.compile(rb'(?im)^(?:authorization|cookie|set-cookie|x-csrf-token|proxy-authorization|x-mt-authorization):[ ]*([^\r\n]+)')
+HDR = re.compile(rb'(?im)^(?:authorization|cookie|set-cookie|x-csrf-token|proxy-authorization|x-mt-authorization|marimo-server-token):[ ]*([^\r\n]+)')
 FIELD = re.compile(rb'(?i)(?<![\w-])(?:password|passwd|retype|_csrf|token|access_token|secret|dbpass|smtp_auth_password|magic_token|admin_password_confirm|admin_password|config)=([^&\s"\'<>]+)')
 JSONF = re.compile(rb'(?i)"(?:password|token|sha1|access_token|secret|accessToken|sessionId|salt|pubKey|proof)"\s*:\s*"([^"]+)"')
-HTML = re.compile(rb'(?i)csrf_?token["\']?\s*[:=]\s*["\']([^"\']{8,})["\']|name="(?:_csrf|magic_token|config|dbpass|smtp_auth_password)"[^>]*?(?:value|content)="([^"]{4,})"')
+HTML = re.compile(rb'(?i)(?:csrf_?|server)token["\']?\s*[:=]\s*["\']([^"\']{8,})["\']|data-token="([^"]{8,})"|name="(?:_csrf|magic_token|config|dbpass|smtp_auth_password)"[^>]*?(?:value|content)="([^"]{4,})"')
 CONTENT = re.compile(rb'"content"\s*:\s*"((?:[^"\\]|\\.)*)"', re.S)
 TOK = re.compile(rb'\\u[0-9a-fA-F]{4}|\\.|[^\\]', re.S)
 
@@ -32,8 +33,9 @@ def patch_ranges(buf, code):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("src"); ap.add_argument("dst"); ap.add_argument("--target", required=True)
-    ap.add_argument("--port", type=int, required=True); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); a = ap.parse_args()
+    ap.add_argument("--port", type=int, required=True); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-logins", action="store_true"); a = ap.parse_args()
     hides = [re.compile(l.rstrip("\n").encode(), re.S) for l in open(a.hide) if l.strip() and l[0] != "#"] if a.hide else []
+    login_rx = () if a.show_logins else (HDR, FIELD, JSONF, HTML)
     b = open(a.src, "rb").read(); e = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">", b"\x4d\x3c\xb2\xa1": "<", b"\xa1\xb2\x3c\x4d": ">"}[b[:4]]
     assert struct.unpack(e + "I", b[20:24])[0] == 1, "expected an Ethernet capture"
     tgt = bytes(map(int, a.target.split("."))); pk, st, i, seen = [], {}, 24, 0
@@ -49,7 +51,7 @@ def main():
         if f[o + 13] & 2 and k in st and st[k][-1].seg: st[k].append(Stream())
         s = st.setdefault(k, [Stream()])[-1]; s.add(0, seq, f[o + 13], bytes(f[p:end])); pk.append((rec, f, (s, seq, o, p, end)))
     vals, code, cut = set(), set(), {}
-    env = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets else {}
+    env = dict(l.strip().split("=", 1) for l in open(a.secrets) if "=" in l) if a.secrets and not a.show_logins else {}
     pw = {v.strip("'\"") for k, v in env.items() if k.endswith(("PW", "PASS")) and v}
     vals |= {v[:-1].encode() for v in pw}  # typed with a mistake at the end
     for v in pw: vals |= {v.encode(), urllib.parse.quote_plus(v).encode()} | {base64.b64encode(f"{u}:{v}".encode()) for u in env.values()}
@@ -57,7 +59,7 @@ def main():
     for s in {id(x): x for l in st.values() for x in l}.values():
         buf, _ = s.build(); z = s.base if s.base is not None else min(s.seg, default=0)
         assert len(buf) >= max((((q - z) & 0xffffffff) + len(d) for q, (_, d) in s.seg.items() if (q - z) & 0xffffffff < 1 << 31), default=0) * .98, "gap in a stream"; built[id(s)] = buf; r = cut[id(s)] = []
-        for rx in (HDR, FIELD, JSONF, HTML):
+        for rx in login_rx:
             for m in rx.finditer(buf):
                 g = next(x for x in range(1, rx.groups + 1) if m[x]); r.append(m.span(g))
                 if rx is HDR:
@@ -68,7 +70,7 @@ def main():
                 for g in range(1, rx.groups + 1):
                     if m[g]: r.append(m.span(g)); code.add(m[g])
         if a.hide_patch_body: r += list(patch_ranges(buf, code))
-    code = {c for c in code if len(c) >= 12}; vals = {v for v in vals if len(v) >= 6}; clean = {}
+    short = {c for c in code if len(c) < 12}; code -= short; vals = {v for v in vals if len(v) >= 6}; clean = {}
     for s, buf in built.items():
         out = bytearray(buf)
         for v in vals | code:
@@ -90,7 +92,7 @@ def main():
             w.write(rec + f)
     z = open(a.dst, "rb").read() + b"\n" + b"\n".join(clean.values()); joined = re.sub(rb'\r\n[0-9a-fA-F]+\r\n', b'', z)
     bad = sum(v in q for v in vals | code for q in (z, joined)); gz = sum(b"\x1f\x8b\x08" in c for c in clean.values())
-    for rx in (HDR, FIELD, JSONF, HTML): bad += sum(1 for q in clean.values() for m in rx.finditer(q) if set(next(x for x in m.groups() if x)) != {88})
-    print(f"{os.path.basename(a.dst)}: kept {len(pk)} of {seen} packets, {len(vals)} secret values, {len(code)} exploit lines, {gz} compressed streams, survivors {bad}")
+    for rx in login_rx: bad += sum(1 for q in clean.values() for m in rx.finditer(q) if set(next(x for x in m.groups() if x)) != {88})
+    print(f"{os.path.basename(a.dst)}: kept {len(pk)} of {seen} packets, {len(vals)} secret values, {len(code)} exploit lines, {len(short)} short exploit parts, {gz} compressed streams, survivors {bad}")
     if bad: os.remove(a.dst); sys.exit(1)
 if __name__ == "__main__": main()
