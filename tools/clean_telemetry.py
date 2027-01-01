@@ -5,7 +5,7 @@
   clean_telemetry.py RUN_DIR CVE HTTP_PORT OUT_DIR --app NAME [--secrets lab.env] [--hide-patch-body]
       [--hide FILE] [--show-response REGEX] [--extra-port N] [--drop-root START END]
       [--telnet] [--callback PORT] [--only REGEX] [--log FILE] [--openwire PORT] [--process REGEX]
-      [--ws] [--show-logins]
+      [--ws] [--ssh] [--show-logins]
 
 Keeps: osquery events, application logs, and HTTP decoded from the host pcap to JSON.
 Leaves out: raw pcaps, journals, state snapshots and exploit output (SSH keys, cookies, exploit code).
@@ -19,11 +19,12 @@ program's journal lines (auth.jsonl) in place of web and application logs. Typed
 to one line per connection (openwire.jsonl). --process keeps matching lines of the list of processes that
 were already running when the recording started (processes.jsonl).
 --ws writes WebSocket sessions as text (websocket.jsonl), with whether the client sent a Cookie header.
+--ssh decodes the readable start of every SSH connection on HTTP_PORT to ssh.jsonl, in place of web requests.
 --show-logins keeps passwords, cookies and tokens readable. Use it when they only work on lab machines that are deleted
 after the run. Patterns in the --hide file are still removed.
 Fails if any known lab secret, or its Base64 login form, survives in the output.
 """
-import argparse, base64, collections, datetime, io, json, os, re, struct, sys, tarfile
+import argparse, base64, collections, datetime, gzip, hashlib, io, json, os, re, struct, sys, tarfile
 HIDE = "[removed]"
 SECRET_HEADERS = {"authorization", "cookie", "set-cookie", "x-csrf-token", "proxy-authorization", "x-mt-authorization", "marimo-server-token"}
 SECRET_FIELDS = re.compile(r'(?i)(?<!\.)\b(password|passwd|retype|_csrf|token|access_token|secret|dbpass|smtp_auth_password|magic_token|admin_password_confirm|admin_password|config)=([^&\s"]+)')
@@ -122,7 +123,9 @@ def http_rows(pcap, port, hide, show=None):
             elif body[:4] == b"\xac\xed\x00\x05": r["request_body"] = {"format": "Java serialized object", "java_strings": list(dict.fromkeys(s.decode() for s in java_strings(body, 5)))}
             elif txt and ("json" in low.get("content-type", "") or "form" in low.get("content-type", "")): r["request_body"] = scrub(txt)[:1500]
             if n < len(rs):
-                _, sl, sh, slow, sb = rs[n]; r["status"] = int(sl.split(" ")[1]); r["response_type"] = slow.get("content-type", ""); r["response_bytes"] = len(sb)
+                _, sl, sh, slow, sb = rs[n]
+                if slow.get("content-encoding") == "gzip": sb = gzip.decompress(sb)
+                r["status"] = int(sl.split(" ")[1]); r["response_type"] = slow.get("content-type", ""); r["response_bytes"] = len(sb)
                 if "/raw/proof" in uri or (show and re.search(show, uri)) or r["status"] >= 500: r["response_body"] = scrub(sb.decode("utf-8", "replace"))[:1500]
             rows.append(r)
     return sorted(rows, key=lambda r: r["time"])
@@ -223,6 +226,34 @@ def openwire_rows(pcap, port):
         rows.append(r)
     return sorted(rows, key=lambda r: r["time"])
 
+SSHMSG = {1: "DISCONNECT", 2: "IGNORE", 3: "UNIMPLEMENTED", 4: "DEBUG", 5: "SERVICE_REQUEST", 20: "KEXINIT", 21: "NEWKEYS", 30: "KEX_INIT", 31: "KEX_REPLY", 32: "KEX_32", 33: "KEX_33", 34: "KEX_34", 50: "USERAUTH_REQUEST", 80: "GLOBAL_REQUEST", 90: "CHANNEL_OPEN", 94: "CHANNEL_DATA", 98: "CHANNEL_REQUEST"}
+def ssh_plain(b):
+    """Everything one side of an SSH connection sent before it turned on encryption (RFC 4253, 4254)."""
+    out, j = [], b.find(b"\n"); r = {"banner": b[:j].decode("latin1").strip()}; i = j + 1
+    while j >= 0 and i + 6 <= len(b):
+        n, pad = struct.unpack("!IB", b[i:i + 5])
+        if not 2 <= n <= 35000 or i + 4 + n > len(b): out.append("unreadable"); break
+        m = b[i + 5:i + 4 + n - pad]; i += 4 + n; out.append(SSHMSG.get(m[0], str(m[0])))
+        st = lambda k: (m[k + 4:k + 4 + struct.unpack("!I", m[k:k + 4])[0]], k + 4 + struct.unpack("!I", m[k:k + 4])[0])
+        if m[0] == 20:
+            k, L = 17, []
+            for _ in range(10): v, k = st(k); L.append(v.decode("latin1"))
+            r["random_bytes_all_zero"] = m[1:17] == bytes(16); r["hassh"] = hashlib.md5(";".join((L[0], L[2], L[4], L[6])).encode()).hexdigest()
+        if m[0] == 90: r["opens_channel"] = st(1)[0].decode("latin1")
+        if m[0] == 98:
+            v, k = st(5); r["asks_for"] = v.decode("latin1")
+            if v == b"exec": r["command"] = scrub(st(k + 1)[0].decode("utf-8", "replace"))
+        if m[0] == 21: break
+    return r, out, len(b) - i if "NEWKEYS" in out else 0
+def ssh_rows(pcap, port):
+    rows = []
+    for (sa, sp, da, dp, _), (a, z, cs, ss, _) in streams(pcap, lambda s, x, d, y: y == port).items():
+        if not cs.seg: continue
+        (c, cm, ce), (s, sm, se) = ssh_plain(cs.build()[0]), ssh_plain(ss.build()[0])
+        rows.append({"time": utc(a), "end": utc(z), "src_ip": sa, "src_port": sp, "dest_ip": da, "dest_port": dp, "client_banner": c.pop("banner"), "server_banner": s["banner"],
+                     "client_readable_messages": cm, "server_readable_messages": sm, "client_turned_on_encryption": "NEWKEYS" in cm, **{"client_" + k: v for k, v in c.items()}, "client_encrypted_bytes": ce, "server_encrypted_bytes": se})
+    return sorted(rows, key=lambda r: r["time"])
+
 def logins(b, kind):
     names = {1: "runlevel", 2: "boot", 5: "init", 6: "login_prompt", 7: "session_start", 8: "session_end"}; z = lambda q: q.split(b"\0")[0].decode("utf-8", "replace")
     for i in range(0, len(b) - 383, 384):
@@ -235,7 +266,7 @@ def dump(path, rows):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("run"); ap.add_argument("cve"); ap.add_argument("port", type=int); ap.add_argument("out")
-    ap.add_argument("--app"); ap.add_argument("--log"); ap.add_argument("--openwire", type=int); ap.add_argument("--process"); ap.add_argument("--ws", action="store_true"); ap.add_argument("--show-logins", action="store_true"); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
+    ap.add_argument("--app"); ap.add_argument("--log"); ap.add_argument("--openwire", type=int); ap.add_argument("--process"); ap.add_argument("--ws", action="store_true"); ap.add_argument("--ssh", action="store_true"); ap.add_argument("--show-logins", action="store_true"); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
     ap.add_argument("--extra-port", type=int); ap.add_argument("--telnet", action="store_true"); ap.add_argument("--callback", type=int); ap.add_argument("--only", default="."); ap.add_argument("--drop-root", nargs=2, type=float); a = ap.parse_args()
     if a.hide: HIDES.extend(re.compile(l.rstrip("\n"), re.S) for l in open(a.hide) if l.strip() and l[0] != "#")
     if a.show_logins: SHOW.append(1)
@@ -271,6 +302,7 @@ def main():
         if a.openwire: dump(os.path.join(d, "openwire.jsonl"), openwire_rows(cap, a.openwire))
         if a.telnet:
             rows = telnet_rows(cap, a.port, typed); dump(os.path.join(d, "telnet.jsonl"), rows); print(ph, "osquery", len(ev), "telnet", len(rows)); continue
+        if a.ssh: rows = ssh_rows(cap, a.port); dump(os.path.join(d, "ssh.jsonl"), rows); print(ph, "osquery", len(ev), "ssh", len(rows)); continue
         rows = http_rows(os.path.join(a.run, f"host_{a.cve}_{ph}.pcap"), a.port, a.hide_patch_body and ph == "attack", a.show_response)
         if a.extra_port and ph == "attack": rows = sorted(rows + http_rows(os.path.join(a.run, f"host_{a.cve}_{ph}.pcap"), a.extra_port, False), key=lambda r: r["time"])
         with open(os.path.join(d, "http.jsonl"), "w") as f:
