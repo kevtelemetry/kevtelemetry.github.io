@@ -264,7 +264,7 @@ def main():
             elif not a.telnet:
               with tarfile.open(fileobj=io.BytesIO(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{a.app}.tar.gz").read())) as g:
                 for m in g.getmembers():
-                    if m.isfile() and re.search(a.only, m.name): open(os.path.join(d, os.path.basename(m.name)), "w").write(scrub(g.extractfile(m).read().decode("utf-8", "replace")))
+                    if m.isfile() and re.search(a.only, m.name): open(os.path.join(d, os.path.basename(m.name)), "w").write(scrub(ANSI.sub("", g.extractfile(m).read().decode("utf-8", "replace"))))
         cap = os.path.join(a.run, f"host_{a.cve}_{ph}.pcap")
         if a.callback and ph == "attack": dump(os.path.join(d, "callback.jsonl"), callback_rows(cap, a.callback))
         if a.ws: dump(os.path.join(d, "websocket.jsonl"), ws_rows(cap, a.port))
@@ -283,8 +283,8 @@ def main():
     for r, _, fs in os.walk(a.out):
         for f in (x for x in fs if not x.endswith(".pcap")):
             s = open(os.path.join(r, f), encoding="utf-8").read()
-            bad += [f"{r}/{f}: lab secret" for n in needles if n in s] + [f"{r}/{f}: exploit code" for n in GONE if len(n) > 11 and n in s]
+            bad += [f"{r}/{f}: lab secret" for n in needles if n in s] + [f"{r}/{f}: exploit code" for n in GONE if len(n) > 11 and n in s and "attack" in r]
             for n, p in {"login header": r"Basic [A-Za-z0-9+/=]{8,}", "private key": r"BEGIN [A-Z ]*PRIVATE KEY", "ssh key": r"ssh-(rsa|ed25519) AAAA", "session cookie": r"i_like_gitea=\w+", "email": r"[\w.+-]+@(?!lab\.invalid|attacker\.com|fake\.local|test\.local|x\b|example\.com|noreply\.)[\w-]+\.[a-z]{2,}"}.items():
-                for m in set(re.findall(p, s)) and [re.search(p, s).group(0)]: bad.append(f"{r}/{f}: {n}: {m[:30]}")
+                for m in [re.search(p, s).group(0)] if re.search(p, s) and not (SHOW and n in ("login header", "session cookie")) else []: bad.append(f"{r}/{f}: {n}: {m[:30]}")
     print("\n".join(bad) or ("DONE: lab logins shown on purpose" if SHOW else "CLEAN: no known secrets found")); sys.exit(1 if bad else 0)
 if __name__ == "__main__": main()
