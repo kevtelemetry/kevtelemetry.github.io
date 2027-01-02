@@ -6,6 +6,7 @@ layout: default
 <figure class="wide">{% capture c %}charts/{{ page.cve }}.svg{% endcapture %}{% include {{ c }} %}
 <figcaption>{{ page.chart_caption }}</figcaption></figure>
 <div class="cols"><aside><dl>{% for f in page.facts %}<dt>{{ f[0] }}</dt><dd>{{ f[1] }}</dd>{% endfor %}</dl>
-<p><a class="get" href="{{ page.download | relative_url }}" download>Download the telemetry</a><br><small>{{ page.download_size }}, zip</small></p></aside>
+<p><a class="get" href="{{ page.download | relative_url }}" download>Download the telemetry</a><br><small>{{ page.download_size }}, zip</small></p>
+<p><small><a href="{{ '/#method' | relative_url }}">How these are made</a></small></p></aside>
 <div class="body">{{ content }}</div></div>
 </article>
