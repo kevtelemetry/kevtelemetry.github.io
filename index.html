@@ -2,7 +2,7 @@
 layout: default
 ---
 <section class="intro"><h1>See what an exploited server records, and what a healthy one does</h1>
-<p class="lede"><strong>Our goal is to help defenders learn to spot threats,</strong> by showing what normal use and real attacks look like in the same server's telemetry. We run vulnerabilities from CISA's Known Exploited list in an isolated lab and record the server three times: idle, in normal use, and under attack. You get the logs, the detections, and proof of what stays quiet on a normal day.</p></section>
+<p class="lede"><strong>Our goal is to help defenders understand the attack and spot threats,</strong> by showing what normal use and real attacks look like in the same server's telemetry. We run vulnerabilities from CISA's Known Exploited list in an isolated lab and record the server three times: idle, in normal use, and under attack. You get the logs, the detections, and proof of what stays quiet on a normal day.</p></section>
 {% assign latest = site.articles | sort: "run" | last %}
 <figure class="wide">{% capture c %}charts/{{ latest.cve }}.svg{% endcapture %}{% include {{ c }} %}
 <figcaption>From the <a href="{{ latest.url | relative_url }}">{{ latest.product }} recording</a>. Blue marks also happen in normal use. Red marks only appear under attack, so that is where to point a detection.</figcaption></figure>
