@@ -7,8 +7,8 @@ layout: default
 <figure class="wide">{% capture c %}charts/{{ latest.cve }}.svg{% endcapture %}{% include {{ c }} %}
 <figcaption>From the <a href="{{ latest.url | relative_url }}">{{ latest.product }} recording</a>. Blue marks also happen in normal use. Red marks only appear under attack, so that is where to point a detection.</figcaption></figure>
 <section id="recordings"><h2>Recordings</h2>
-<table class="list"><thead><tr><th>Vulnerability</th><th>Product</th><th>What gives it away</th><th>Telemetry</th></tr></thead><tbody>
-{% assign all = site.articles | sort: "run" | reverse %}{% for a in all %}<tr><td><a href="{{ a.url | relative_url }}">{{ a.cve }}</a></td><td>{{ a.product }}</td><td>{{ a.tell }}</td><td><a href="{{ a.download | relative_url }}" download>{{ a.download_size }}</a></td></tr>
+<table class="list"><thead><tr><th>Vulnerability</th><th>Product</th><th>What gives it away</th><th>Added to KEV</th><th>Telemetry</th></tr></thead><tbody>
+{% assign all = site.articles | sort: "kev_added" | reverse %}{% for a in all %}<tr><td><a href="{{ a.url | relative_url }}">{{ a.cve }}</a></td><td>{{ a.product }}</td><td>{{ a.tell }}</td><td class="kev">{{ a.kev_added | date: "%-d %b %Y" }}</td><td><a href="{{ a.download | relative_url }}" download>{{ a.download_size }}</a></td></tr>
 {% endfor %}</tbody></table></section>
 <section id="method" class="prose"><h2>Method</h2>
 <p>Every recording uses one virtual machine with no internet access, running the vulnerable version of the product.</p>

@@ -42,8 +42,9 @@ table{border-collapse:collapse;width:100%;margin:1rem 0 1.5rem;line-height:1.4}
 th{text-align:left;font-weight:700;border-bottom:2px solid var(--ink);padding:.5rem 1rem .5rem 0}
 td{border-bottom:1px solid var(--rule);padding:.65rem 1rem .65rem 0;vertical-align:top}
 .num td:not(:first-child),.num th:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
+.list td.kev{white-space:nowrap}
 .list td:first-child{white-space:nowrap;font-weight:700}
-@media (max-width:40rem){.list thead{display:none}.list tr{display:block;border-bottom:1px solid var(--rule);padding:.75rem 0}.list td{display:block;border:0;padding:.1rem 0}}
+@media (max-width:40rem){.list thead{display:none}.list tr{display:block;border-bottom:1px solid var(--rule);padding:.75rem 0}.list td{display:block;border:0;padding:.1rem 0}.list td.kev::before{content:"Added to KEV "}}
 footer{margin-top:5rem;padding-block:0 3rem;color:var(--soft);font-size:1rem}
 .rec.small{display:none}
 @media (max-width:46rem){.rec.large{display:none}.rec.small{display:block}.rec.small text{font-size:14px}.rec.small .ph{font-size:15.5px}.rec.small .sub{font-size:13px}}
