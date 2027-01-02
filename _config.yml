@@ -6,4 +6,6 @@ kramdown: {input: GFM, syntax_highlighter_opts: {disable: true}}
 collections: {articles: {output: true, permalink: "/:name/"}}
 defaults:
   - {scope: {path: "", type: articles}, values: {layout: article}}
+  - {scope: {path: google8cff4374929437a6.html}, values: {sitemap: false}}
+plugins: [jekyll-sitemap]
 exclude: [tools, README.md, LICENSE, LICENSE-CONTENT, DISCLAIMER.md]
