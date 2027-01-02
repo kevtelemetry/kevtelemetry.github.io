@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="12" fill="#1f2a37"/>
+  <!-- long continuous-feed printout, folding at the bottom -->
+  <path d="M13 5H51V45H13Z" fill="#fff"/>
+  <path d="M13 45H51L55 52H17Z" fill="#b9c3cf"/>
+  <path d="M17 52H55L51 60H13Z" fill="#e8edf2"/>
+  <g fill="#1f2a37">
+    <circle cx="17" cy="11" r="1.7"/><circle cx="17" cy="20" r="1.7"/><circle cx="17" cy="29" r="1.7"/><circle cx="17" cy="38" r="1.7"/>
+    <circle cx="47" cy="11" r="1.7"/><circle cx="47" cy="20" r="1.7"/><circle cx="47" cy="29" r="1.7"/><circle cx="47" cy="38" r="1.7"/>
+  </g>
+  <g fill="#6b7a8c">
+    <rect x="22" y="9" width="20" height="4"/>
+    <rect x="22" y="17" width="15" height="4"/>
+    <rect x="22" y="33" width="18" height="4"/>
+    <rect x="22" y="41" width="12" height="3"/>
+    <rect x="23" y="55" width="22" height="2.5"/>
+  </g>
+  <rect x="22" y="25" width="20" height="4" fill="#d92d20"/>
+</svg>
