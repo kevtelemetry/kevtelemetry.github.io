@@ -1,0 +1,23 @@
+---
+layout: null
+sitemap: false
+---
+<?xml version="1.0" encoding="utf-8"?>
+{% assign items = site.articles | sort: "run" | reverse %}
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>{{ site.title }}</title>
+  <subtitle>{{ site.description | xml_escape }}</subtitle>
+  <id>{{ '/' | absolute_url }}</id>
+  <link href="{{ '/' | absolute_url }}"/>
+  <link rel="self" href="{{ '/feed.xml' | absolute_url }}"/>
+  <updated>{{ items.first.recorded | date_to_xmlschema }}</updated>
+  <author><name>kevtelemetry</name></author>
+  {% for a in items %}<entry>
+    <title>{{ a.cve }} {{ a.app }}: {{ a.title | xml_escape }}</title>
+    <link href="{{ a.url | absolute_url }}"/>
+    <id>{{ a.url | absolute_url }}</id>
+    <updated>{{ a.recorded | date_to_xmlschema }}</updated>
+    <summary>{{ a.lede | xml_escape }}</summary>
+  </entry>
+  {% endfor %}
+</feed>
