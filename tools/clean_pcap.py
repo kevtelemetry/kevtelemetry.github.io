@@ -9,7 +9,7 @@ Overwrites secrets and exploit code with X, same length, then recomputes TCP che
 --show-logins keeps passwords, cookies and tokens, for lab machines that are deleted after the run. --hide still applies.
 Fails, and deletes the output, if a secret or exploit line survives.
 """
-import argparse, base64, os, re, struct, sys, urllib.parse
+import argparse, base64, os, re, struct, sys, urllib.parse, zlib
 from clean_telemetry import Stream
 HDR = re.compile(rb'(?im)^(?:authorization|cookie|set-cookie|x-csrf-token|proxy-authorization|x-mt-authorization|marimo-server-token):[ ]*([^\r\n]+)')
 FIELD = re.compile(rb'(?i)(?<![\w-])(?:password|passwd|retype|_csrf|token|access_token|secret|dbpass|smtp_auth_password|magic_token|admin_password_confirm|admin_password|config)=([^&\s"\'<>]+)')
@@ -30,6 +30,18 @@ def patch_ranges(buf, code):
                 if t is None: break
                 start, line = m.start(1) + t.end(), b""
             else: line += t[0]
+
+def packed_ranges(buf, hides):
+    """Compressed replies can't be edited in place. If one holds something to hide, overwrite the whole compressed body."""
+    for m in re.finditer(rb"HTTP/1\.[01] \d{3} [^\r\n]*\r\n(.*?)\r\n\r\n", buf, re.S):
+        h = m[1].lower(); i = m.end(); parts = []
+        if b"content-encoding: gzip" not in h: continue
+        if b"transfer-encoding: chunked" in h:
+            while (c := re.compile(rb"([0-9a-fA-F]+)[^\r\n]*\r\n").match(buf, i)) and int(c[1], 16): parts.append((c.end(), c.end() + int(c[1], 16))); i = parts[-1][1] + 2
+        elif n := re.search(rb"content-length: (\d+)", h): parts = [(i, i + int(n[1]))]
+        try: body = zlib.decompressobj(31).decompress(b"".join(buf[x:y] for x, y in parts))
+        except zlib.error: raise SystemExit("a compressed reply could not be read")
+        if any(rx.search(body) for rx in hides): print("overwrote a compressed reply of", sum(y - x for x, y in parts), "bytes"); yield from parts
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("src"); ap.add_argument("dst"); ap.add_argument("--target", required=True)
@@ -70,6 +82,7 @@ def main():
                 for g in range(1, rx.groups + 1):
                     if m[g]: r.append(m.span(g)); code.add(m[g])
         if a.hide_patch_body: r += list(patch_ranges(buf, code))
+        if hides: r += list(packed_ranges(buf, hides))
     short = {c for c in code if len(c) < 12}; code -= short; vals = {v for v in vals if len(v) >= 6}; clean = {}
     for s, buf in built.items():
         out = bytearray(buf)

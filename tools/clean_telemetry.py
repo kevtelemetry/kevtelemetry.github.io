@@ -5,7 +5,7 @@
   clean_telemetry.py RUN_DIR CVE HTTP_PORT OUT_DIR --app NAME [--secrets lab.env] [--hide-patch-body]
       [--hide FILE] [--show-response REGEX] [--extra-port N] [--drop-root START END]
       [--telnet] [--callback PORT] [--only REGEX] [--log FILE] [--openwire PORT] [--process REGEX]
-      [--ws] [--ssh] [--show-logins]
+      [--ws] [--ssh] [--journal NAMES] [--also NAME] [--show-logins]
 
 Keeps: osquery events, application logs, and HTTP decoded from the host pcap to JSON.
 Leaves out: raw pcaps, journals, state snapshots and exploit output (SSH keys, cookies, exploit code).
@@ -15,11 +15,14 @@ Leaves out: raw pcaps, journals, state snapshots and exploit output (SSH keys, c
 program's journal lines (auth.jsonl) in place of web and application logs. Typed passwords are removed.
 --callback writes a text transcript of connections the server opened to PORT (callback.jsonl).
 --only keeps just the application logs whose name matches.
---log keeps one plain application log (use instead of --app). --openwire decodes ActiveMQ's own protocol on PORT
+--log keeps one plain application log, with or without --app. --openwire decodes ActiveMQ's own protocol on PORT
 to one line per connection (openwire.jsonl). --process keeps matching lines of the list of processes that
 were already running when the recording started (processes.jsonl).
 --ws writes WebSocket sessions as text (websocket.jsonl), with whether the client sent a Cookie header.
 --ssh decodes the readable start of every SSH connection on HTTP_PORT to ssh.jsonl, in place of web requests.
+--also keeps the logs of a second application folder, such as a database.
+--journal keeps the system log lines of these programs (journal.jsonl), such as sshd,sudo, and decodes no traffic. For
+local attacks, where the network shows only encrypted SSH. SSH key fingerprints are removed.
 --show-logins keeps passwords, cookies and tokens readable. Use it when they only work on lab machines that are deleted
 after the run. Patterns in the --hide file are still removed.
 Fails if any known lab secret, or its Base64 login form, survives in the output.
@@ -266,7 +269,7 @@ def dump(path, rows):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("run"); ap.add_argument("cve"); ap.add_argument("port", type=int); ap.add_argument("out")
-    ap.add_argument("--app"); ap.add_argument("--log"); ap.add_argument("--openwire", type=int); ap.add_argument("--process"); ap.add_argument("--ws", action="store_true"); ap.add_argument("--ssh", action="store_true"); ap.add_argument("--show-logins", action="store_true"); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
+    ap.add_argument("--app"); ap.add_argument("--log"); ap.add_argument("--openwire", type=int); ap.add_argument("--process"); ap.add_argument("--ws", action="store_true"); ap.add_argument("--ssh", action="store_true"); ap.add_argument("--journal"); ap.add_argument("--also"); ap.add_argument("--show-logins", action="store_true"); ap.add_argument("--secrets"); ap.add_argument("--hide-patch-body", action="store_true"); ap.add_argument("--hide"); ap.add_argument("--show-response")
     ap.add_argument("--extra-port", type=int); ap.add_argument("--telnet", action="store_true"); ap.add_argument("--callback", type=int); ap.add_argument("--only", default="."); ap.add_argument("--drop-root", nargs=2, type=float); a = ap.parse_args()
     if a.hide: HIDES.extend(re.compile(l.rstrip("\n"), re.S) for l in open(a.hide) if l.strip() and l[0] != "#")
     if a.show_logins: SHOW.append(1)
@@ -288,14 +291,19 @@ def main():
                 L = sorted((r for k in ("wtmp", "btmp") for r in logins(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{k}").read(), k) if lo - 5 <= r[0] <= hi), key=lambda r: r[0]); dump(os.path.join(d, "logins.jsonl"), [r for _, r in L])
                 J = [json.loads(l) for l in t.extractfile(f"{ph}/system/{a.cve}_{ph}_journal.jsonl").read().decode("utf-8", "replace").splitlines() if l[:1] == "{"]
                 dump(os.path.join(d, "auth.jsonl"), [{"time": utc(int(x["__REALTIME_TIMESTAMP"]) / 1e6), "program": x["SYSLOG_IDENTIFIER"], "pid": x.get("_PID", ""), "message": str(x["MESSAGE"])} for x in J if x.get("SYSLOG_IDENTIFIER") in ("login", "telnetd", "inetd")])
+            if a.journal:
+                W = set(a.journal.split(",")); J = [json.loads(l) for l in t.extractfile(f"{ph}/system/{a.cve}_{ph}_journal.jsonl").read().decode("utf-8", "replace").splitlines() if l[:1] == "{"]
+                dump(os.path.join(d, "journal.jsonl"), [{"time": utc(int(x["__REALTIME_TIMESTAMP"]) / 1e6), "program": x["SYSLOG_IDENTIFIER"], "pid": x.get("_PID", ""), "message": re.sub(r"SHA256:\S+", HIDE, str(x["MESSAGE"]))} for x in J if x.get("SYSLOG_IDENTIFIER") in W])
             if a.process:
                 R = json.load(t.extractfile(f"{ph}/state/{a.cve}_{ph}_processes-start.json"))
                 dump(os.path.join(d, "processes.jsonl"), [{k: scrub(x[k]).strip('"') for k in ("pid", "parent", "uid", "path", "cmdline")} for x in R if re.search(a.process, x["cmdline"])])
             if a.log: open(os.path.join(d, a.log), "w").write(scrub(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{a.log}").read().decode("utf-8", "replace")))
-            elif not a.telnet:
-              with tarfile.open(fileobj=io.BytesIO(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{a.app}.tar.gz").read())) as g:
+            if a.app and not a.telnet and not a.journal:
+             for nm in (x for x in (a.app, a.also) if x):
+              with tarfile.open(fileobj=io.BytesIO(t.extractfile(f"{ph}/app/{a.cve}_{ph}_{nm}.tar.gz").read())) as g:
                 for m in g.getmembers():
                     if m.isfile() and re.search(a.only, m.name): open(os.path.join(d, os.path.basename(m.name)), "w").write(scrub(ANSI.sub("", g.extractfile(m).read().decode("utf-8", "replace"))))
+        if a.journal: print(ph, "osquery", len(ev)); continue
         cap = os.path.join(a.run, f"host_{a.cve}_{ph}.pcap")
         if a.callback and ph == "attack": dump(os.path.join(d, "callback.jsonl"), callback_rows(cap, a.callback))
         if a.ws: dump(os.path.join(d, "websocket.jsonl"), ws_rows(cap, a.port))
